@@ -62,6 +62,8 @@ ralph/plane.sh set-field <id> <field> <value>       # Set one custom field's val
 > - ❌ WRONG: `set-pr <id> "$PR_URL"` immediately followed by `add-comment <id> "$(git log -1 ...)"` or `add-comment <id> "[PR #57](...)"`.
 > - ✅ RIGHT: `set-pr <id> "$PR_URL"` — and nothing else about the PR.
 
+> **CRITICAL — `@file` only works for `create-page`/`edit-page`, never for `add-comment`.** Passing `add-comment <id> "@/tmp/body.html"` does not read the file — it posts the literal six-character string `@/tmp/body.html` as the comment, and the call still returns `{"ok": true}`, so nothing looks wrong until a human reads the task. If the body is already in a file, pipe it in instead: `ralph/plane.sh add-comment <id> < body.html` (omitting the `html` argument reads it from stdin). After any scripted `add-comment`, verify with `get-comments <id>` that the posted body is not a bare `@...` path.
+
 When creating a task during implementation, use `backlog` (the default) unless it is needed for parallel work — see *Task states* above for when `todo`/`pre-ai` apply, and for the `Model:`/`Effort:` fields every new task's description must set.
 
 ## GitHub Helper
@@ -137,6 +139,8 @@ ralph/github.sh resolve-thread <thread_id>
 The obvious `jq -r '.description_html' | sed 's/\[ \] x/[x] x/'` one-liner fails **silently** in three ways, and since the whole description is re-uploaded there is no partial-failure to notice: a `sed` that matches nothing still exits 0 (item stays `[ ]`, no error anywhere); `sed`'s `/` delimiter and regex metacharacters break on item text containing a path or URL; and `$(...)` puts KBs of HTML through command substitution, stripping trailing newlines. Adding a *new* item carries none of this risk — `append-description` is a plain append.
 
 **Use `mktemp`, never a fixed path like `/tmp/desc.html`, and chain with `&&` rather than a bare newline between the write and the upload.** Confirmed live on an affiliate-system-1 ralph task: the python assertion failed (the checklist text it was matching against had only ever been posted as a comment, never appended to the description), so the `open(...).write(...)` line never ran — but a fixed `/tmp/desc.html` left over from a *different, unrelated* task's prior session still had that other task's HTML sitting in it, and the next line ran `update-description < /tmp/desc.html` unconditionally regardless of the python script's exit code, uploading that unrelated task's entire description over this one's. `/tmp` is shared machine-wide across every task/session, so a fixed filename is a landmine the moment two tasks ever use this snippet back to back — `mktemp` plus `&&` makes a failed assertion stop the pipeline before any upload happens, instead of silently shipping whatever garbage was already on disk.
+
+**Write a patch script like this with the Write tool, not a `python3 - <<'PY' ... PY` heredoc inside a Bash tool call — a heredoc can get flattened onto one line, and the broken result does not always just hang.** Confirmed live on a sibling ralph deployment: a flattened heredoc silently rewrote what the script was reading, so an assertion on `lines[116]`'s content failed with a *plausible but wrong* `AssertionError`, while a direct `python3 -c` probe against the same file showed the expected text — nothing in the error said "your script was mangled," so the instinct was to re-check the file, not the delivery mechanism. If a heredoc'd script and a quick `python3 -c` probe disagree about a file's contents, suspect the heredoc. Prefer locating an edit region by content (scan for a distinctive line, as in the python snippet above) over a hardcoded line index, so a mismatch fails loudly with "not found" instead of asserting on an unrelated line.
 
 #### 4. Detect merge instruction
 
@@ -302,16 +306,16 @@ ralph/plane.sh set-pr <id> "$PR_URL"
 
 ### 7. Post-task analysis (mandatory — run every iteration, never skip)
 
-Before signalling done, you must reflect on this iteration against all four of the following:
+Before signalling done, you must reflect on this iteration against all of the following:
 
 - **`CLAUDE.md`** — was a rule, convention, or constraint missing, wrong, or out of date?
 - **The skills** (if the repo has any, e.g. `.claude/skills/`) — was a recurring/procedural task missing a skill, or did an existing skill mislead you?
-- **The ralph loop itself** — this `PLANE.md` prompt, and the `plane.sh`/`github.sh`/other helper scripts alongside it — was a step ambiguous, a helper command missing, or something in the loop unnecessary or out of order?
+- **The ralph loop itself** — this `PLANE.md` prompt, and the `plane.sh`/`github.sh`/other helper scripts alongside it — was a step ambiguous, a helper command missing, or something in the loop unnecessary or out of order? **This file and these scripts are generated** from the `ralph-loop` repo's own `template/PLANE.md.tpl`/`template/scripts/*.sh` and get overwritten on the next template sync — a finding here does not belong in a `chore/` PR in this repo. Post it as a task on the `ralph-loop` Plane board (or fix it directly in that repo's template if you have access to it) instead, so the fix survives the next sync rather than being silently reverted by it.
 - **Command discoverability** — for every shell command you ran this iteration, ralph-related (`plane.sh`, `github.sh`, other helper scripts) or project-related (a build/test/lint/deploy script, etc.): could you tell how to invoke it correctly from its documented usage/help text alone, or did you have to open and read the `.sh` file's source to get the invocation right? Needing to read the source to use a command correctly is itself a finding — flag it (missing `--help`/usage comment, undocumented flag, `CLAUDE.md` not mentioning the script at all).
 
 The reflection itself is never skipped. If it turns up nothing concrete, do nothing further — no comment, no branch, no PR.
 
-If it does turn up something concrete and fixable in this repo, fix it directly instead of just describing it — do not post a comment about it on this task; the explanation belongs in the commits and the PR, not in Plane:
+If it does turn up something concrete and fixable about this project's own `CLAUDE.md`, skills, or code (not the generated loop prompt/scripts — see above), fix it directly instead of just describing it — do not post a comment about it on this task; the explanation belongs in the commits and the PR, not in Plane:
 
 ```bash
 git checkout master
