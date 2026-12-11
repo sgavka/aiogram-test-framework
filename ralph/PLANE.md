@@ -156,7 +156,18 @@ ralph/plane.sh add-comment <id> "<p>Answer: …</p>"
 
 ### 1. Create a git branch
 
-**If the task requires no repository changes** (e.g. Plane-pages-only docs work, a test/verification task, or investigation that concludes nothing needs to change in this repo): skip steps 1–6 entirely — no branch, no test/quality-gate run, no commit, no PR — post a comment summarizing what was found/done instead, then go straight to step 7 (post-task analysis — still mandatory, never skipped) and step 9 (signal completion). This task will never be re-queued by *Re-queue on test failure* above, since it has no PR/CI checks to key off — that is expected, not a loop failure.
+**If the task requires no repository changes** (e.g. Plane-pages-only docs work, a test/verification task, or investigation that concludes nothing needs to change in this repo): skip steps 1–6 entirely — no branch, no test/quality-gate run, no commit, no PR — post a final summary comment instead, then go straight to step 7 (post-task analysis — still mandatory, never skipped) and step 9 (signal completion). If this was an investigation task (diagnosing a bug, incident, or anomaly, rather than e.g. docs-only or pure-verification work), structure that summary as:
+
+```html
+<p><strong>Summary</strong></p>
+<p><strong>What happened:</strong> …</p>
+<p><strong>What it affected:</strong> …</p>
+<p><strong>Why it happened:</strong> …</p>
+<p><strong>How to fix it immediately:</strong> …</p>
+<p><strong>How to fix the root cause:</strong> …</p>
+```
+
+For any other no-repository-changes task, a plain summary of what was found/done is enough. This task will never be re-queued by *Re-queue on test failure* above, since it has no PR/CI checks to key off — that is expected, not a loop failure.
 
 If `description_html` mentions a specific branch (e.g. "implement in branch X" or "branch: X"), use that name. Otherwise generate one.
 
@@ -303,6 +314,19 @@ ralph/plane.sh set-pr <id> "$PR_URL"
 ```
 
 `set-pr` posts the comment too (see the CRITICAL note under *Plane API Helper*) — recording the PR is **done** after this call; do not follow it with another `add-comment` about the PR.
+
+### 6.1 Post the final summary comment
+
+After every other comment this iteration (including the one `set-pr` just posted), post one more HTML comment summarizing the implementation:
+
+```html
+<p><strong>Summary</strong></p>
+<p><strong>What was made:</strong> …</p>
+<p><strong>Why it was made:</strong> …</p>
+<p><strong>What it will affect:</strong> …</p>
+```
+
+This is not the PR-link comment the CRITICAL note above forbids duplicating — it does not restate the branch/PR link, so posting it after `set-pr` is correct, not a duplicate.
 
 ### 7. Post-task analysis (mandatory — run every iteration, never skip)
 
