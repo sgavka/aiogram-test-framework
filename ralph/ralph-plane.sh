@@ -206,6 +206,29 @@ _drop_session_field() {
     "$RALPH_DIR/plane.sh" set-field "$id" session_id "" >/dev/null 2>&1 || true
 }
 
+# Write the last_comment_id custom field to the id of the newest comment now
+# on the task, so the next pickup's TASK_JSON only carries comments posted
+# after this point (see the TASK_FIELDS-driven trim below). Comment ids are
+# UUIDs, not sequential, so this is a position marker, not a counter — "new"
+# is always resolved against the full id-ordered list, never the id's value.
+# Called unconditionally every iteration, like _record_session, but — unlike
+# _record_session — only after this iteration's own stats/gist comment
+# (ITER_COMMENT) has already been posted, not right alongside _record_session
+# up near the top of the finishing block: the operator and the agent post
+# through the same Plane account, so authorship cannot tell "new to the
+# agent" apart from "the agent's own," and the same is true of ralph-plane.sh
+# itself — re-fetching after both the agent's run AND this iteration's own
+# stats comment already exist is what keeps either one from reappearing as
+# "new" on the next pickup, without having to know who/what posted what.
+_record_last_comment_id() {
+    local id="$1"
+    local comments last_id
+    comments=$("$RALPH_DIR/plane.sh" get-comments "$id" 2>/dev/null) || return 0
+    last_id=$(jq -r '.[-1].id // ""' <<< "$comments" 2>/dev/null) || return 0
+    [ -n "$last_id" ] || return 0
+    "$RALPH_DIR/plane.sh" set-field "$id" last_comment_id "$last_id" >/dev/null 2>&1 || true
+}
+
 # Optional per-project daily iteration cap (RALPH_MAX_ITERATIONS_PER_DAY).
 # Persisted outside the process (this loop runs forever, but the counter must
 # survive a restart within the same day) as "<local-date>:<count>" so a new
@@ -481,10 +504,14 @@ check_claude_limits() {
     CLAUDE_WEEK_PCT="${CLAUDE_WEEK_PCT:-99}"
 }
 
-# Pre-iteration sweep: any task in Review whose PR's *test* check failed is moved
-# back to Todo so next-task can re-pick it (next-task still decides ordering).
-# Non-test CI failures (build, code quality, deploy) are ignored on purpose — only
-# a genuine test failure demotes the task. PENDING/NONE leaves it in Review.
+# Pre-iteration sweep: any task in Review whose PR has a FAILURE among the CI
+# checks matched by that project's PR_CI_CHECK_PATTERNS (github.sh tests-status;
+# default "test") is moved back to Todo so next-task can re-pick it (next-task
+# still decides ordering). A check that does not match any configured pattern
+# is ignored — whether a code-quality/build/deploy job counts depends entirely
+# on whether the project's PR_CI_CHECK_PATTERNS includes it (see configs/*.env,
+# e.g. ats-php/jobscanner-new/jobscanner-python add a "quality" pattern).
+# PENDING/NONE leaves it in Review.
 sweep_failed_tests() {
     local review_json count
     review_json=$("$RALPH_DIR/plane.sh" list-review 2>/dev/null) || return 0
@@ -834,6 +861,23 @@ while true; do
     if [ -z "$TASK_FIELDS" ]; then
         echo -e "\033[31m  could not read custom fields for task ${TASK_ID} after 3 tries — using description markers and defaults\033[0m"
         TASK_FIELDS='{}'
+    fi
+
+    # Trim TASK_JSON.comments down to only the comments after the one
+    # last_comment_id names (written by _record_last_comment_id at the end of
+    # whichever iteration last touched this task) — avoids re-sending a long
+    # comment history this task's own checklist has already absorbed. Falls
+    # back to the full list, exactly as before this field existed, whenever
+    # it is unset or the id it names is no longer in the list (comment
+    # deleted, field never written, or this project has not created the
+    # custom field yet) — this never silently drops context, it only skips
+    # resending what a prior iteration already synced.
+    TASK_LAST_COMMENT_ID=$(jq -r '.last_comment_id // ""' <<< "$TASK_FIELDS")
+    if [ -n "$TASK_LAST_COMMENT_ID" ]; then
+        TASK_JSON=$(echo "$TASK_JSON" | jq --arg lid "$TASK_LAST_COMMENT_ID" '
+            (.comments | map(.id) | index($lid)) as $idx
+            | if $idx == null then . else .comments = .comments[($idx + 1):] end
+        ')
     fi
 
     # Per-task model override: a task's model field (or, when unset, a
@@ -1186,11 +1230,29 @@ while true; do
     fi
 
     # End of iteration: post stats, then move the task to Review (default) or back to
-    # Todo if the agent signaled <promise>TASK_BLOCKED</promise> (see PLANE.md.tpl
-    # step 3.2.2/9 — the task depends on another, unfinished one) — with signal or not.
+    # Todo — with signal or not. Blocked signals carry their reason (PLANE.md.tpl
+    # step 9): TASK_BLOCKED_BY (another task must finish first) and
+    # TASK_BLOCKED_RECHECK_AFTER (repeat later) go back to Todo, but only once
+    # task-gate confirms a Blocked by:/Recheck-after: gate actually holds the
+    # task — see BLOCK_UNGATED below. TASK_BLOCKED_NEED_HUMAN (questions, a
+    # human decision/approval) goes to Review. Bare TASK_BLOCKED is the
+    # pre-v141 signal, still emitted by projects whose PLANE.md has not been
+    # re-rendered: handled like TASK_BLOCKED_BY, gate check included.
     TASK_BLOCKED=false
-    if grep -q '<promise>TASK_BLOCKED</promise>' "$TMPFILE"; then
+    TASK_NEED_HUMAN=false
+    BLOCK_REASON=""
+    if grep -q '<promise>TASK_BLOCKED_NEED_HUMAN</promise>' "$TMPFILE"; then
+        TASK_NEED_HUMAN=true
+        BLOCK_REASON="need-human"
+    elif grep -q '<promise>TASK_BLOCKED_BY</promise>' "$TMPFILE"; then
         TASK_BLOCKED=true
+        BLOCK_REASON="blocked-by"
+    elif grep -q '<promise>TASK_BLOCKED_RECHECK_AFTER</promise>' "$TMPFILE"; then
+        TASK_BLOCKED=true
+        BLOCK_REASON="recheck-after"
+    elif grep -q '<promise>TASK_BLOCKED</promise>' "$TMPFILE"; then
+        TASK_BLOCKED=true
+        BLOCK_REASON="legacy"
     fi
     TASK_DONE_SIGNAL=false
     if grep -q '<promise>TASK_DONE</promise>' "$TMPFILE"; then
@@ -1206,7 +1268,7 @@ while true; do
     # this exact Claude session (see ITER_RESUME_SESSION_ID/--resume above)
     # instead of restarting cold.
     RATE_LIMITED=false
-    if [ "$TASK_BLOCKED" = false ] && [ "$TASK_DONE_SIGNAL" = false ]; then
+    if [ "$TASK_BLOCKED" = false ] && [ "$TASK_NEED_HUMAN" = false ] && [ "$TASK_DONE_SIGNAL" = false ]; then
         if grep '^{' "$RAWFILE" 2>/dev/null | jq -e '
             select(.type == "rate_limit_event") | (.rate_limit_info.status // "") | test("reject"; "i")
         ' >/dev/null 2>&1; then
@@ -1235,8 +1297,30 @@ while true; do
     # real result, and finish properly (commit/push/create-pr/promise)
     # instead of losing that context and starting cold.
     NO_SIGNAL=false
-    if [ "$TASK_BLOCKED" = false ] && [ "$TASK_DONE_SIGNAL" = false ] && [ "$RATE_LIMITED" = false ]; then
+    if [ "$TASK_BLOCKED" = false ] && [ "$TASK_NEED_HUMAN" = false ] && [ "$TASK_DONE_SIGNAL" = false ] && [ "$RATE_LIMITED" = false ]; then
         NO_SIGNAL=true
+    fi
+
+    # Blocked-signal gate check: a task moved back to Todo is skipped by
+    # next-task only while a Blocked by:/Recheck-after: gate holds it. With
+    # no gate (the agent forgot the marker, named a blocker that is already
+    # resolved, or was really waiting on a human) it is re-picked by the very
+    # next iteration, its session resumed just to say "still blocked" again —
+    # jobscanner-new #3569 did that ~1300 times over 2026-12-09..12 at up to
+    # ~400k context per resume, using most of a week's subscription limit.
+    # So an ungated blocked signal goes to Review instead, where a human sees
+    # it. A failed lookup keeps the signal's own Todo routing (a Plane outage
+    # also stalls next-task, so it cannot turn into a loop by itself).
+    BLOCK_UNGATED=false
+    if [ "$TASK_BLOCKED" = true ] && [ -n "$TASK_ID" ]; then
+        GATE_JSON=$("$RALPH_DIR/plane.sh" task-gate "$TASK_ID" 2>/dev/null) || GATE_JSON=""
+        if [ "$(printf '%s' "$GATE_JSON" | jq -r '.gated // empty' 2>/dev/null)" = "false" ]; then
+            BLOCK_UNGATED=true
+            TASK_BLOCKED=false
+            echo -e "\033[33m  ${BLOCK_REASON} signal but no Blocked by:/Recheck-after: gate holds task ${TASK_ID} — moving it to Review instead of Todo\033[0m"
+        elif [ -z "$GATE_JSON" ]; then
+            echo -e "\033[33m  task-gate lookup failed for ${TASK_ID} — trusting the ${BLOCK_REASON} signal (→ Todo)\033[0m"
+        fi
     fi
 
     # Stuck-resume circuit breaker: the NO_SIGNAL resume feature above exists
@@ -1325,20 +1409,27 @@ while true; do
                 ITER_COMMENT="${ITER_COMMENT}<p>⏱ Hit the Claude usage limit mid-iteration — moved back to Todo. No session id was captured to resume from, so the next pickup starts a fresh session.</p>"
             fi
         fi
+        if [ "$TASK_NEED_HUMAN" = true ]; then
+            ITER_COMMENT="${ITER_COMMENT}<p>🙋 Agent needs a human (TASK_BLOCKED_NEED_HUMAN) — moved to Review. See its comment above for the question/decision; move the task back to Todo once answered.</p>"
+        fi
+        if [ "$BLOCK_UNGATED" = true ]; then
+            ITER_COMMENT="${ITER_COMMENT}<p>⚠ Agent signaled ${BLOCK_REASON} but no unresolved <code>Blocked by: #&lt;seq&gt;</code> or future <code>Recheck-after:</code> is on this task, so Todo would re-pick it immediately — moved to Review instead. Add the missing gate (or answer what it is waiting for) and move it back to Todo.</p>"
+        fi
         if [ "$NO_SIGNAL" = true ]; then
             if [ "$RESUME_FAILED" = true ]; then
                 ITER_COMMENT="${ITER_COMMENT}<p>⚠ Could not resume the previous Claude session (<code>${ITER_RESUME_SESSION_ID}</code>) — it was no longer available. Moved back to Todo; the next pickup starts a fresh session instead of retrying the same dead one.</p>"
             elif [ "$STUCK_RESUME" = true ]; then
-                ITER_COMMENT="${ITER_COMMENT}<p>⚠ Resumed the same Claude session ${NO_SIGNAL_STREAK} times in a row with no TASK_DONE/TASK_BLOCKED signal each time — this looks like a permanently stuck/crashed session, not a transient mid-wait. Dropping it; the next pickup starts a fresh session instead of resuming it again. See the gist log above for what the agent was doing when it stopped.</p>"
+                ITER_COMMENT="${ITER_COMMENT}<p>⚠ Resumed the same Claude session ${NO_SIGNAL_STREAK} times in a row with no TASK_DONE/TASK_BLOCKED_* signal each time — this looks like a permanently stuck/crashed session, not a transient mid-wait. Dropping it; the next pickup starts a fresh session instead of resuming it again. See the gist log above for what the agent was doing when it stopped.</p>"
             elif [ -n "$RUN_SESSION_ID" ]; then
                 _persist_resume_session "$TASK_ID" "$RUN_SESSION_ID"
                 printf '<p>No-Signal-Streak: %s</p>' "$NO_SIGNAL_STREAK" | "$RALPH_DIR/plane.sh" append-description "$TASK_ID" >/dev/null 2>&1 || true
-                ITER_COMMENT="${ITER_COMMENT}<p>⚠ Iteration ended with no TASK_DONE/TASK_BLOCKED signal (${NO_SIGNAL_STREAK}/${NO_SIGNAL_STREAK_LIMIT} consecutive) — moved back to Todo; the next pickup will resume this exact Claude session (<code>${RUN_SESSION_ID}</code>) instead of starting cold, so it can pick back up (e.g. check on a backgrounded command it was mid-wait on) and finish properly. See the gist log above for what the agent was doing when it stopped.</p>"
+                ITER_COMMENT="${ITER_COMMENT}<p>⚠ Iteration ended with no TASK_DONE/TASK_BLOCKED_* signal (${NO_SIGNAL_STREAK}/${NO_SIGNAL_STREAK_LIMIT} consecutive) — moved back to Todo; the next pickup will resume this exact Claude session (<code>${RUN_SESSION_ID}</code>) instead of starting cold, so it can pick back up (e.g. check on a backgrounded command it was mid-wait on) and finish properly. See the gist log above for what the agent was doing when it stopped.</p>"
             else
-                ITER_COMMENT="${ITER_COMMENT}<p>⚠ Iteration ended with no TASK_DONE/TASK_BLOCKED signal and no session id was captured — moved back to Todo; the next pickup starts a fresh session. See the gist log above for what the agent was doing when it stopped.</p>"
+                ITER_COMMENT="${ITER_COMMENT}<p>⚠ Iteration ended with no TASK_DONE/TASK_BLOCKED_* signal and no session id was captured — moved back to Todo; the next pickup starts a fresh session. See the gist log above for what the agent was doing when it stopped.</p>"
             fi
         fi
         "$RALPH_DIR/plane.sh" add-comment "$TASK_ID" "$ITER_COMMENT" 2>/dev/null || true
+        _record_last_comment_id "$TASK_ID"
         if [ "$TASK_BLOCKED" = true ] || [ "$RATE_LIMITED" = true ] || [ "$NO_SIGNAL" = true ]; then
             "$RALPH_DIR/plane.sh" set-todo "$TASK_ID" 2>/dev/null || true
         else
@@ -1359,7 +1450,14 @@ while true; do
     if [ "$TASK_BLOCKED" = true ]; then
         rm -f "$TMPFILE"
         echo ""
-        echo -e "\033[90m[$(date +%H:%M:%S)]\033[0m \033[1;33m── Task ${TASK_ID} blocked — moved back to Todo. Starting fresh session (iteration $ITERATION) ──\033[0m"
+        echo -e "\033[90m[$(date +%H:%M:%S)]\033[0m \033[1;33m── Task ${TASK_ID} blocked (${BLOCK_REASON}) — moved back to Todo. Starting fresh session (iteration $ITERATION) ──\033[0m"
+        echo ""
+        continue
+    fi
+    if [ "$TASK_NEED_HUMAN" = true ] || [ "$BLOCK_UNGATED" = true ]; then
+        rm -f "$TMPFILE"
+        echo ""
+        echo -e "\033[90m[$(date +%H:%M:%S)]\033[0m \033[1;33m── Task ${TASK_ID} needs a human (${BLOCK_REASON}$([ "$BLOCK_UNGATED" = true ] && echo ', no gate')) — moved to Review. Starting fresh session (iteration $ITERATION) ──\033[0m"
         echo ""
         continue
     fi

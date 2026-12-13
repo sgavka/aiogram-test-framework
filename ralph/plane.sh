@@ -10,6 +10,7 @@
 #   docs/plane.sh set-priority <id> <priority>            — change an existing issue's priority (urgent|high|medium|low|none) — e.g. an operator bumping a task via Telegram's /setpriority
 #   docs/plane.sh list-review                            — Review-state tasks [{id,sequence_id,name,description_html}]
 #   docs/plane.sh list-blocked                           — Todo tasks held back by an unresolved "Blocked by: #<seq>" reference and/or a pending "Recheck-after:" date (each task carries `blocked`/`recheck_after`, distinguishing the two); for a blocker reference also its sequence_id/name/state/url and whether it is a plain (Done) or "(review)" gate. Each entry also carries its own url. The read-only counterpart to next-task's blocker gate; evaluates both gates regardless of PLANE_RESPECT_BLOCKERS
+#   docs/plane.sh task-gate <id>                         — does next-task's gate currently hold this one task back? {"gated","blocked","recheck_pending","recheck_after","respect_blockers"} — evaluates the task's own "Blocked by:"/"Recheck-after:" the same way next-task does, whatever its current state (automation-internal: ralph-plane.sh checks it before requeueing a TASK_BLOCKED_BY/TASK_BLOCKED_RECHECK_AFTER task, so a signal with no real gate behind it cannot be re-picked in a loop)
 #   docs/plane.sh add-comment <id> [html]                — post a comment on an issue (body must be HTML; read from stdin if omitted)
 #   docs/plane.sh get-comments <id>                      — list all comments on an issue as JSON
 #   docs/plane.sh update-description <id>                — replace description_html (reads new HTML from stdin)
@@ -47,7 +48,7 @@
 #                                                          images embedded inline in description/comment HTML and never sees a non-embedded file
 #   docs/plane.sh list-fields                            — project's custom field definitions [{id,name,display_name,field_type,is_required,is_active,options:[{id,name}]}]
 #   docs/plane.sh get-fields <issue_id>                  — the custom field values an issue holds (null for unset fields)
-#   docs/plane.sh task-overrides <issue_id>              — {model, effort, session_id, re_check_after} from the custom fields (null when unset); what ralph reads before falling back to the Model:/Effort:/Resume-Session:/Recheck-after: description markers
+#   docs/plane.sh task-overrides <issue_id>              — {model, effort, session_id, re_check_after, last_comment_id} from the custom fields (null when unset); what ralph reads before falling back to the Model:/Effort:/Resume-Session:/Recheck-after: description markers (last_comment_id has no description-marker fallback — it is automation-only, see ralph-plane.sh)
 #   docs/plane.sh set-field <issue_id> <field> <value>   — set one custom field's value; <field> by name or id (resolved via list-fields); <value> converted
 #                                                          per the field's type (quoted for text/date/datetime, bare for integer/float, option name-or-id for
 #                                                          select, a work-item UUID for relation, comma-separated UUIDs for multi_relation); "" clears it
@@ -675,14 +676,18 @@ _issue_with_comments() {
 }
 
 # The per-task overrides Plane custom fields can carry, read by ralph and by
-# next-task's recheck gate: {model, effort, session_id, re_check_after}. A
-# field that is unset comes back null, so each caller falls back to the old
-# description marker ("Model:", "Effort:", "Resume-Session:", "Recheck-after:")
-# when it is null. select values are resolved to option names; re_check_after
-# is normalized to the same Kyiv-local "YYYY-MM-DDTHH:MM" form the description
-# convention uses, so the two compare identically. Exits non-zero on a failed
-# lookup rather than returning all-null — a failed read must not look like an
-# empty answer (same rule as next-task's lookups).
+# next-task's recheck gate: {model, effort, session_id, re_check_after,
+# last_comment_id}. A field that is unset comes back null, so each caller
+# falls back to the old description marker ("Model:", "Effort:",
+# "Resume-Session:", "Recheck-after:") when it is null — last_comment_id has
+# no description-marker fallback, since it is written only by the automation
+# (see _record_last_comment_id in ralph-plane.sh) and simply means "show the
+# full comment history" when unset. select values are resolved to option
+# names; re_check_after is normalized to the same Kyiv-local
+# "YYYY-MM-DDTHH:MM" form the description convention uses, so the two compare
+# identically. Exits non-zero on a failed lookup rather than returning
+# all-null — a failed read must not look like an empty answer (same rule as
+# next-task's lookups).
 _task_overrides() {
     local pid="$1" issue_id="$2"
     local values fields='{"results":[]}' out recheck_raw normalized
@@ -695,7 +700,7 @@ _task_overrides() {
             | if $f == null or $f.value == null then null
               elif $f.field_type == "select" then ($fields.results[] | select(.id == $f.custom_field) | .options[] | select(.id == $f.value) | .name) // null
               else $f.value end;
-        {model: val("model"), effort: val("effort"), session_id: val("session_id"), re_check_after: val("re_check_after")}
+        {model: val("model"), effort: val("effort"), session_id: val("session_id"), re_check_after: val("re_check_after"), last_comment_id: val("last_comment_id")}
     ') || return 1
     recheck_raw=$(jq -r '.re_check_after // ""' <<< "$out")
     if [ -n "$recheck_raw" ]; then
@@ -818,6 +823,61 @@ cmd_next_task() {
     rm -f "$seqmap_file"
     echo '{"done": true, "message": "all candidate tasks are blocked by unresolved dependencies or a pending recheck date"}'
     exit 0
+}
+
+# Would next-task's gate currently skip this one task? Same blocker/recheck
+# evaluation as cmd_next_task's candidate walk, for a single task in any
+# state — ralph-plane.sh calls it after a TASK_BLOCKED_BY /
+# TASK_BLOCKED_RECHECK_AFTER signal, before moving the task back to Todo: a
+# task requeued with no gate actually holding it is re-picked by the very
+# next next-task call, and resuming its session just to have it repeat "still
+# blocked" looped ~1300 times on jobscanner-new #3569 (2026-12-09..12). With
+# PLANE_RESPECT_BLOCKERS unset next-task applies no gate at all, so neither
+# does this: gated=false.
+cmd_task_gate() {
+    local id="$1" pid
+    pid=$(_project_id)
+
+    if [ "${PLANE_RESPECT_BLOCKERS:-0}" != "1" ]; then
+        echo '{"gated": false, "blocked": false, "recheck_pending": false, "recheck_after": null, "respect_blockers": false}'
+        return
+    fi
+
+    local today desc blocked=false overrides recheck_at recheck
+    # Kyiv wall time, same clock the Recheck-after: description convention is written in.
+    today=$(TZ=Europe/Kyiv date +%Y-%m-%dT%H:%M)
+    desc=$(_get_desc "$pid" "$id")
+
+    # The blocker walk needs every issue's state (a whole-board read, ~1 min
+    # on a large board) — skip it when there is no reference to resolve.
+    if printf '%s' "$desc" | grep -qiE 'blocked[- ]by'; then
+        local states resolved_ids resolved_review_ids seqmap_tmp seqmap_file
+        states=$(_states "$pid")
+        resolved_ids=$(echo "$states" | jq -c '[.results[] | select(.group == "completed" or .group == "cancelled") | .id]')
+        resolved_review_ids=$(echo "$states" | jq -c '[.results[] | select(.group == "completed" or .group == "cancelled" or (.name | test("review"; "i"))) | .id]')
+        seqmap_tmp=$(mktemp)
+        _all_issues "$pid" "id,sequence_id,state" > "$seqmap_tmp"
+        seqmap_file=$(_write_seq_map_file "$seqmap_tmp" "state")
+        rm -f "$seqmap_tmp"
+        blocked=$(jq -n --arg desc "$desc" --rawfile seqmap_raw "$seqmap_file" \
+            --argjson resolved "$resolved_ids" --argjson resolved_review "$resolved_review_ids" \
+            "(\$seqmap_raw | fromjson) as \$seqmap | $_BLOCKER_JQ | .blocked")
+        rm -f "$seqmap_file"
+    fi
+    overrides=$(_task_overrides "$pid" "$id") || exit 1
+    recheck_at=$(jq -r '.re_check_after // ""' <<< "$overrides")
+    if [ -n "$recheck_at" ]; then
+        recheck=$(jq -cn --arg d "$recheck_at" --arg today "$today" '{pending: ($d > $today), date: $d}')
+    else
+        recheck=$(jq -n --arg desc "$desc" --arg today "$today" "$_RECHECK_JQ")
+    fi
+    jq -n --argjson blocked "${blocked:-false}" --argjson recheck "$recheck" '{
+        gated: ($blocked or ($recheck.pending == true)),
+        blocked: $blocked,
+        recheck_pending: ($recheck.pending == true),
+        recheck_after: ($recheck.date // null),
+        respect_blockers: true
+    }'
 }
 
 # Todo tasks held back by an unresolved "Blocked by: #<seq>" reference or a
@@ -1938,6 +1998,7 @@ case "$CMD" in
     set-priority)         cmd_set_priority "${1:?issue_id required}" "${2:?priority required}" ;;
     list-review)         cmd_list_review ;;
     list-blocked)        cmd_list_blocked ;;
+    task-gate)           cmd_task_gate "${1:?issue_id required}" ;;
     set-done)            cmd_set_done "${1:?issue_id required}" ;;
     set-cancelled)       cmd_set_cancelled "${1:?issue_id required}" ;;
     set-branch)          cmd_set_branch "${1:?issue_id required}" "${2:?branch required}" ;;
