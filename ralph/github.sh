@@ -7,6 +7,7 @@
 #   github.sh pr-number <branch>            — PR number for a branch ("" if none)
 #   github.sh pr-url <branch>               — PR html URL for a branch ("" if none)
 #   github.sh pr-state <branch>             — PR state: OPEN | MERGED | CLOSED | NONE
+#   github.sh pr-branch <pr_number>         — head branch name for a PR number ("" if not found)
 #   github.sh tests-status <branch>         — test check only: SUCCESS | FAILURE | PENDING | NONE
 #   github.sh mergeable <branch>            — merge conflict status: MERGEABLE | CONFLICTING | UNKNOWN | NONE
 #   github.sh unresolved-threads <branch>   — unresolved review threads as JSON
@@ -75,6 +76,11 @@ cmd_pr_state() {
         echo "WARNING: gh pr list failed for branch $branch: $out" >&2
         echo "NONE"
     fi
+}
+
+cmd_pr_branch() {
+    local pr="${1:?pr_number required}"
+    gh pr view "$pr" --json headRefName --jq '.headRefName // empty' 2>/dev/null || echo ""
 }
 
 # Aggregate conclusion of every PR check whose name matches any pattern in
@@ -217,6 +223,7 @@ case "$CMD" in
     pr-number)           cmd_pr_number "${1:-}" ;;
     pr-url)              cmd_pr_url "${1:-}" ;;
     pr-state)            cmd_pr_state "${1:-}" ;;
+    pr-branch)           cmd_pr_branch "${1:-}" ;;
     tests-status)        cmd_tests_status "${1:-}" ;;
     mergeable)           cmd_mergeable "${1:-}" ;;
     unresolved-threads)  cmd_unresolved_threads "${1:-}" ;;
@@ -225,7 +232,7 @@ case "$CMD" in
     deploy)              cmd_deploy "${1:-}" "${2:-}" ;;
     *)
         echo "Usage: $0 <command> [args]"
-        echo "Commands: pr-number <branch> | pr-url <branch> | pr-state <branch> | tests-status <branch> | mergeable <branch> | unresolved-threads <branch> | resolve-thread <thread_id> | create-pr <base> <head> <title> <body> | deploy <workflow> <branch>"
+        echo "Commands: pr-number <branch> | pr-url <branch> | pr-state <branch> | pr-branch <pr_number> | tests-status <branch> | mergeable <branch> | unresolved-threads <branch> | resolve-thread <thread_id> | create-pr <base> <head> <title> <body> | deploy <workflow> <branch>"
         exit 1
         ;;
 esac

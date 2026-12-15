@@ -504,6 +504,28 @@ check_claude_limits() {
     CLAUDE_WEEK_PCT="${CLAUDE_WEEK_PCT:-99}"
 }
 
+# Extract the branch a Review task's CI/mergeability should be checked
+# against for the two sweeps below. Primary source is the "Branch:
+# <code>...</code>" tag set-branch writes; if that tag is missing — e.g. an
+# agent committed its work onto a different task's already-open branch/PR
+# instead of creating its own per PLANE.md step 1, then called set-pr without
+# ever calling set-branch (confirmed live: ats-php #3768 landed in sibling
+# task #3769's PR #797 this way, and was invisible to both sweeps as a
+# result, Plane task #3776) — fall back to resolving the branch from the
+# task's own "PR: <a href=".../pull/<n>">" link via `github.sh pr-branch`.
+# Empty if neither resolves.
+_review_task_branch() {
+    local desc_html="$1" branch pr_num
+    branch=$(printf '%s' "$desc_html" | grep -oP 'Branch:\s*(?:<code[^>]*>)?\K[^<]+' | tail -1 || echo "")
+    if [ -n "$branch" ]; then
+        printf '%s' "$branch"
+        return 0
+    fi
+    pr_num=$(printf '%s' "$desc_html" | grep -oP '/pull/\K[0-9]+' | tail -1 || echo "")
+    [ -z "$pr_num" ] && return 0
+    "$RALPH_DIR/github.sh" pr-branch "$pr_num" 2>/dev/null || echo ""
+}
+
 # Pre-iteration sweep: any task in Review whose PR has a FAILURE among the CI
 # checks matched by that project's PR_CI_CHECK_PATTERNS (github.sh tests-status;
 # default "test") is moved back to Todo so next-task can re-pick it (next-task
@@ -523,8 +545,7 @@ sweep_failed_tests() {
     for i in $(seq 0 $((count - 1))); do
         id=$(echo "$review_json" | jq -r ".[$i].id")
         seq=$(echo "$review_json" | jq -r ".[$i].sequence_id // \"?\"")
-        branch=$(echo "$review_json" | jq -r ".[$i].description_html // \"\"" \
-            | grep -oP 'Branch:\s*(?:<code[^>]*>)?\K[^<]+' | tail -1 || echo "")
+        branch=$(_review_task_branch "$(echo "$review_json" | jq -r ".[$i].description_html // \"\"")")
         [ -z "$branch" ] && continue
         status=$("$RALPH_DIR/github.sh" tests-status "$branch" 2>/dev/null || echo "NONE")
         if [ "$status" = "FAILURE" ]; then
@@ -561,8 +582,7 @@ sweep_merge_conflicts() {
     for i in $(seq 0 $((count - 1))); do
         id=$(echo "$review_json" | jq -r ".[$i].id")
         seq=$(echo "$review_json" | jq -r ".[$i].sequence_id // \"?\"")
-        branch=$(echo "$review_json" | jq -r ".[$i].description_html // \"\"" \
-            | grep -oP 'Branch:\s*(?:<code[^>]*>)?\K[^<]+' | tail -1 || echo "")
+        branch=$(_review_task_branch "$(echo "$review_json" | jq -r ".[$i].description_html // \"\"")")
         [ -z "$branch" ] && continue
         mergeable=$("$RALPH_DIR/github.sh" mergeable "$branch" 2>/dev/null || echo "NONE")
         if [ "$mergeable" = "CONFLICTING" ]; then
