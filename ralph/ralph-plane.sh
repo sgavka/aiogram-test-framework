@@ -149,14 +149,14 @@ _clear_resume_marker() {
         sleep 10
     done
     if [ -z "$issue" ]; then
-        echo "  could not re-read task $id to clear its Resume-Session/Resume-Cwd/No-Signal-Streak markers (3 tries)" >&2
+        echo "  could not re-read task $id to clear its Resume-Session/Resume-Cwd/No-Signal-Streak/Blocked-Streak markers (3 tries)" >&2
         return 1
     fi
     desc=$(printf '%s' "$issue" | jq -r '.description_html // ""')
-    printf '%s' "$desc" | grep -qE 'Resume-Session:|Resume-Cwd:|No-Signal-Streak:' || return 0
-    if ! printf '%s' "$desc" | sed -E 's#<p>Resume-Session:[^<]*</p>##g; s#<p>Resume-Cwd:[^<]*</p>##g; s#<p>No-Signal-Streak:[^<]*</p>##g' \
+    printf '%s' "$desc" | grep -qE 'Resume-Session:|Resume-Cwd:|No-Signal-Streak:|Blocked-Streak:' || return 0
+    if ! printf '%s' "$desc" | sed -E 's#<p>Resume-Session:[^<]*</p>##g; s#<p>Resume-Cwd:[^<]*</p>##g; s#<p>No-Signal-Streak:[^<]*</p>##g; s#<p>Blocked-Streak:[^<]*</p>##g' \
         | "$RALPH_DIR/plane.sh" update-description "$id" >/dev/null 2>&1; then
-        echo "  could not write task $id's description to clear its Resume-Session/Resume-Cwd/No-Signal-Streak markers" >&2
+        echo "  could not write task $id's description to clear its Resume-Session/Resume-Cwd/No-Signal-Streak/Blocked-Streak markers" >&2
         return 1
     fi
 }
@@ -1154,8 +1154,39 @@ while true; do
     # `claude --resume <bogus-uuid>` exits 0 with exactly this shape). Detected
     # here so the no-signal fallback below drops the dead id and starts fresh
     # next time instead of re-resuming it.
+    #
+    # A second, narrower shape of the same "this session can never work
+    # again" outcome: a long-lived resumed session's stored transcript grows
+    # past the API's hard 32MB raw-text ceiling, at which point automatic
+    # compaction can no longer run and every single --resume of it dies with
+    # "Prompt is too long · automatic compaction failed: API Error: 400 too
+    # many total text bytes: X > 32000000". Nothing about that is transient —
+    # the transcript only ever grows — so the session is permanently dead and
+    # must be dropped on the FIRST occurrence rather than left to the
+    # No-Signal-Streak circuit breaker below, which needs three consecutive
+    # no-signal iterations to trip and so costs three wasted paid iterations
+    # at best. Detected against the raw stream-json, not RESULT_JSON, because
+    # the message arrives as an error/assistant event rather than in the
+    # result event's own fields. Confirmed live on jobscanner-new #3569 and
+    # k8s-stack #3539 (ralph-loop task #3743), which between them burned
+    # ~1550 no-op iterations this way.
+    # Paired with num_turns=0 so an agent that merely *mentions* those strings
+    # (one working on ralph-plane.sh itself, say — its tool output lands in
+    # the same raw stream) does not get its own healthy session dropped: a
+    # session actually over the cap never gets a single real turn in.
+    SESSION_OVER_COMPACTION_CAP=false
+    if [ "$(echo "$RESULT_JSON" | jq -r '.num_turns // 0')" = "0" ] \
+        && grep -qiE 'too many total text bytes|automatic compaction failed' "$RAWFILE" 2>/dev/null; then
+        SESSION_OVER_COMPACTION_CAP=true
+    fi
+
     RESUME_FAILED=false
-    if [ -n "$ITER_RESUME_SESSION_ID" ] \
+    if [ "$SESSION_OVER_COMPACTION_CAP" = true ]; then
+        RESUME_FAILED=true
+        echo -e "\033[31m  session ${ITER_RESUME_SESSION_ID:-$RUN_SESSION_ID} is past the API's 32MB transcript/compaction ceiling — permanently un-resumable, dropping it now\033[0m"
+        RUN_SESSION_ID=""
+        [ -n "$TASK_ID" ] && _drop_session_field "$TASK_ID"
+    elif [ -n "$ITER_RESUME_SESSION_ID" ] \
         && [ "$(echo "$RESULT_JSON" | jq -r '.subtype // ""')" = "error_during_execution" ] \
         && [ "$(echo "$RESULT_JSON" | jq -r '.num_turns // 0')" = "0" ]; then
         RESUME_FAILED=true
@@ -1343,6 +1374,55 @@ while true; do
         fi
     fi
 
+    # Stuck-blocked circuit breaker: BLOCK_UNGATED above only catches a
+    # signal that is *currently* ungated — it has no memory across
+    # iterations, so a resumed session that keeps asserting the exact same
+    # stale TASK_BLOCKED_* conclusion every time (without the task-gate
+    # lookup ever reporting "ungated", whether because the gate state is
+    # genuinely slow to reflect reality, the resumed session never
+    # refreshes the marker it is relying on, or the lookup itself is wrong)
+    # has no cap, unlike NO_SIGNAL_STREAK below. Also, regardless of what
+    # task-gate says, _record_session a few lines down unconditionally
+    # re-persists this run's session id even for a plain TASK_BLOCKED
+    # outcome — nothing ever drops it on this path the way STUCK_RESUME
+    # drops a dead no-signal session, so the same resumed session keeps
+    # getting --resume'd (and keeps growing the next iteration's input
+    # tokens/cost) for as long as it keeps emitting the same signal.
+    # Confirmed live on jobscanner-new #3599 ("Still blocked on #3580",
+    # ralph-loop task #3780): template v141 added the task-gate check
+    # specifically for this task (named in its own CHANGELOG entry) and it
+    # still looped roughly 330 more times after v141 was deployed and
+    # self-updated into the running loop, well past the point its named
+    # blocker (#3580) had already been cancelled. Track consecutive
+    # TASK_BLOCKED_* outcomes from the same resumed session chain via a
+    # "Blocked-Streak: <n>" marker (same pattern as No-Signal-Streak) and
+    # force the task to Review once it reaches RALPH_BLOCKED_RESUME_LIMIT
+    # (default 3, same threshold NO_SIGNAL_STREAK_LIMIT uses) regardless of
+    # what task-gate just said — a session that cannot make progress on
+    # being resumed is exactly the case NO_SIGNAL_STREAK already treats as
+    # stuck; this just extends that same judgment to the TASK_BLOCKED_*
+    # signals, which were otherwise exempt from it.
+    BLOCKED_STREAK_LIMIT="${RALPH_BLOCKED_RESUME_LIMIT:-3}"
+    BLOCKED_STREAK=0
+    STUCK_BLOCKED=false
+    if [ "$TASK_BLOCKED" = true ]; then
+        BLOCKED_MARKER_STREAK=$(echo "$TASK_JSON" | jq -r '.description_html // ""' \
+            | grep -ioP '(?<=blocked-streak:)[[:space:]]*\K[0-9]+' | tail -1 || echo "")
+        [ -z "$BLOCKED_MARKER_STREAK" ] && BLOCKED_MARKER_STREAK=0
+        if [ -n "$ITER_RESUME_SESSION_ID" ]; then
+            BLOCKED_STREAK=$((BLOCKED_MARKER_STREAK + 1))
+        else
+            BLOCKED_STREAK=1
+        fi
+        if [ "$BLOCKED_STREAK" -ge "$BLOCKED_STREAK_LIMIT" ]; then
+            STUCK_BLOCKED=true
+            TASK_BLOCKED=false
+            RUN_SESSION_ID=""
+            [ -n "$TASK_ID" ] && _drop_session_field "$TASK_ID"
+            echo -e "\033[31m  same ${BLOCK_REASON} signal resumed ${BLOCKED_STREAK} times in a row with no progress — moving task ${TASK_ID} to Review instead of Todo, regardless of task-gate\033[0m"
+        fi
+    fi
+
     # Stuck-resume circuit breaker: the NO_SIGNAL resume feature above exists
     # for a transient case (the agent was legitimately mid-wait on a
     # backgrounded command when its process died) and expects the resumed
@@ -1435,8 +1515,16 @@ while true; do
         if [ "$BLOCK_UNGATED" = true ]; then
             ITER_COMMENT="${ITER_COMMENT}<p>⚠ Agent signaled ${BLOCK_REASON} but no unresolved <code>Blocked by: #&lt;seq&gt;</code> or future <code>Recheck-after:</code> is on this task, so Todo would re-pick it immediately — moved to Review instead. Add the missing gate (or answer what it is waiting for) and move it back to Todo.</p>"
         fi
+        if [ "$STUCK_BLOCKED" = true ]; then
+            ITER_COMMENT="${ITER_COMMENT}<p>⚠ Resumed the same Claude session and got the same ${BLOCK_REASON} signal ${BLOCKED_STREAK} times in a row with no progress — this looks like a stuck session repeating a stale conclusion, not a real, currently-held gate. Dropping the session and moving to Review instead of Todo; re-check whether this is actually still blocked before moving it back.</p>"
+        fi
+        if [ "$TASK_BLOCKED" = true ]; then
+            printf '<p>Blocked-Streak: %s</p>' "$BLOCKED_STREAK" | "$RALPH_DIR/plane.sh" append-description "$TASK_ID" >/dev/null 2>&1 || true
+        fi
         if [ "$NO_SIGNAL" = true ]; then
-            if [ "$RESUME_FAILED" = true ]; then
+            if [ "$SESSION_OVER_COMPACTION_CAP" = true ]; then
+                ITER_COMMENT="${ITER_COMMENT}<p>⚠ Claude session <code>${ITER_RESUME_SESSION_ID:-$RUN_SESSION_ID}</code> has grown past the API's 32MB transcript ceiling, so automatic compaction can no longer run and every resume of it fails immediately (<code>too many total text bytes</code>). It is permanently un-resumable — dropped it right away; the next pickup starts a fresh session. Moved back to Todo.</p>"
+            elif [ "$RESUME_FAILED" = true ]; then
                 ITER_COMMENT="${ITER_COMMENT}<p>⚠ Could not resume the previous Claude session (<code>${ITER_RESUME_SESSION_ID}</code>) — it was no longer available. Moved back to Todo; the next pickup starts a fresh session instead of retrying the same dead one.</p>"
             elif [ "$STUCK_RESUME" = true ]; then
                 ITER_COMMENT="${ITER_COMMENT}<p>⚠ Resumed the same Claude session ${NO_SIGNAL_STREAK} times in a row with no TASK_DONE/TASK_BLOCKED_* signal each time — this looks like a permanently stuck/crashed session, not a transient mid-wait. Dropping it; the next pickup starts a fresh session instead of resuming it again. See the gist log above for what the agent was doing when it stopped.</p>"
@@ -1474,10 +1562,10 @@ while true; do
         echo ""
         continue
     fi
-    if [ "$TASK_NEED_HUMAN" = true ] || [ "$BLOCK_UNGATED" = true ]; then
+    if [ "$TASK_NEED_HUMAN" = true ] || [ "$BLOCK_UNGATED" = true ] || [ "$STUCK_BLOCKED" = true ]; then
         rm -f "$TMPFILE"
         echo ""
-        echo -e "\033[90m[$(date +%H:%M:%S)]\033[0m \033[1;33m── Task ${TASK_ID} needs a human (${BLOCK_REASON}$([ "$BLOCK_UNGATED" = true ] && echo ', no gate')) — moved to Review. Starting fresh session (iteration $ITERATION) ──\033[0m"
+        echo -e "\033[90m[$(date +%H:%M:%S)]\033[0m \033[1;33m── Task ${TASK_ID} needs a human (${BLOCK_REASON}$([ "$BLOCK_UNGATED" = true ] && echo ', no gate')$([ "$STUCK_BLOCKED" = true ] && echo ', stuck resume')) — moved to Review. Starting fresh session (iteration $ITERATION) ──\033[0m"
         echo ""
         continue
     fi

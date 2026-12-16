@@ -435,16 +435,76 @@ _convert_field_value() {
 # sequence_id is intentionally KEPT (used for branch names / PR bodies).
 _STRIP_NOISE='del(.point, .description_binary, .start_date, .target_date, .sort_order, .is_draft, .external_source, .external_id, .project, .workspace, .estimate_point, .description_text)'
 
+# Returns the description with Plane's root <div> wrapper already stripped
+# (see _unwrap_desc): every caller appends or prepends a fragment and hands
+# the result straight to _patch_desc, so keeping the wrapper would make each
+# write nest one level deeper.
 _get_desc() {
     local pid="$1" issue_id="$2"
-    _curl "$BASE/projects/$pid/issues/$issue_id/" | jq -r '.description_html // ""'
+    _unwrap_desc "$(_curl "$BASE/projects/$pid/issues/$issue_id/" | jq -r '.description_html // ""')"
 }
 
+# Plane re-serializes every saved description_html through its editor and
+# always hands it back as exactly ONE root element, a bare <div> wrapping
+# everything (verified live: a body sent with two top-level nodes, or with
+# none at all, comes back wrapped in one <div>; a body that already IS one
+# <div> comes back byte-identical). So any value read via _get_desc can be
+# unwrapped by stripping that one leading <div> and trailing </div> — no
+# parsing needed, and no risk of splitting a "<div>A</div><div>B</div>" pair,
+# since Plane never stores that shape.
+#
+# This matters because append/prepend are read-then-full-replace: without
+# unwrapping, "<div>old</div>" + "<p>new</p>" is two top-level nodes, so
+# Plane wraps the pair in yet another <div> and the description gains one
+# nesting level on EVERY append. That compounds into total, silent data loss:
+# Plane's server-side HTML parser caps nesting at 255 levels and discards
+# everything below it, so at ~254 appends the entire description collapses to
+# a content-free shell of 254 empty <div>s. Confirmed live on jobscanner-new
+# #3569 and k8s-stack #3539 (both exactly 254 divs, 0 bytes of content, after
+# ~750 no-signal resume iterations each) and reproduced exactly by PATCHing a
+# 300-deep nesting. Every description marker goes at once -- Branch:, Model:,
+# Effort:, Blocked by:, Recheck-after:, Resume-Session:, No-Signal-Streak: --
+# which is why ralph-plane.sh's stuck-resume circuit breaker read its streak
+# back as 0 forever and never tripped (ralph-loop task #3743).
+_unwrap_desc() {
+    local d="$1"
+    if [[ "$d" == "<div>"*"</div>" ]]; then
+        d="${d#<div>}"
+        d="${d%</div>}"
+    fi
+    printf '%s' "$d"
+}
+
+# Last-resort backstop for a description that is ALREADY deeply nested (one
+# written before _unwrap_desc existed, or by anything else that round-trips
+# the raw value): past Plane's 255-level parser cap the whole description is
+# discarded server-side with no error, so collapse the wrappers first and
+# keep the text instead. <div> carries no meaning in a Plane description --
+# its editor emits <p>/<ul>/<h1>/<pre>/<blockquote>/<table>/<image-component>
+# and uses <div> only as this root wrapper -- so dropping every <div> tag is
+# lossless for content while being the only thing that can save it.
+_PLANE_MAX_DESC_DIV_DEPTH=200
+_collapse_desc_divs() {
+    local d="$1" n
+    n=$(printf '%s' "$d" | grep -o '<div>' | wc -l)
+    if [ "$n" -ge "$_PLANE_MAX_DESC_DIV_DEPTH" ]; then
+        echo "WARNING: description has ${n} nested <div> wrappers (cap ${_PLANE_MAX_DESC_DIV_DEPTH}); flattening them -- past 255 Plane silently discards the whole description" >&2
+        d=$(printf '%s' "$d" | sed -E 's#</?div>##g')
+    fi
+    printf '%s' "$d"
+}
+
+# --rawfile/-d @- rather than `jq -n --arg d "$new_desc"` + `-d "$payload"`:
+# a description can cross MAX_ARG_STRLEN (128 KiB, the per-argv-string cap)
+# in either place, exactly as pages did before v56's _jq_with_desc. Issue
+# descriptions funnel every write (update/append/prepend-description) through
+# here, so the ceiling applies to all three.
 _patch_desc() {
     local pid="$1" issue_id="$2" new_desc="$3"
     local payload
-    payload=$(jq -n --arg d "$new_desc" '{description_html: $d}')
-    _curl -X PATCH -d "$payload" "$BASE/projects/$pid/issues/$issue_id/" >/dev/null
+    new_desc=$(_collapse_desc_divs "$new_desc")
+    payload=$(_jq_with_desc "$new_desc" '{description_html: $desc}')
+    _curl -X PATCH -d @- "$BASE/projects/$pid/issues/$issue_id/" <<< "$payload" >/dev/null
 }
 
 # Post an HTML comment. Bodies are sent as-is (must already be HTML); a plain
@@ -483,10 +543,12 @@ cmd_get_issue() {
     local issue_id="$1"
     local pid
     pid=$(_project_id)
-    local issue custom_fields
-    issue=$(_curl "$BASE/projects/$pid/issues/$issue_id/" | jq "$_STRIP_NOISE")
-    custom_fields=$(_curl "$BASE/projects/$pid/work-items/$issue_id/custom-field-values/" | jq '.')
-    jq -n --argjson issue "$issue" --argjson cf "$custom_fields" '$issue + {custom_fields: $cf}'
+    local issue_tmp cf_tmp
+    issue_tmp=$(mktemp); cf_tmp=$(mktemp)
+    _curl "$BASE/projects/$pid/issues/$issue_id/" | jq "$_STRIP_NOISE" > "$issue_tmp"
+    _curl "$BASE/projects/$pid/work-items/$issue_id/custom-field-values/" | jq '.' > "$cf_tmp"
+    jq -n --slurpfile issue "$issue_tmp" --slurpfile cf "$cf_tmp" '$issue[0] + {custom_fields: $cf[0]}'
+    rm -f "$issue_tmp" "$cf_tmp"
 }
 
 # Look up an issue by its human-readable ref (project identifier + sequence
@@ -803,7 +865,7 @@ cmd_next_task() {
     while IFS= read -r id; do
         [ -n "$id" ] || continue
         desc=$(_get_desc "$pid" "$id")
-        blocked=$(jq -n --arg desc "$desc" --rawfile seqmap_raw "$seqmap_file" \
+        blocked=$(_jq_with_desc "$desc" --rawfile seqmap_raw "$seqmap_file" \
             --argjson resolved "$resolved_ids" --argjson resolved_review "$resolved_review_ids" \
             "(\$seqmap_raw | fromjson) as \$seqmap | $_BLOCKER_JQ | .blocked")
         [ "$blocked" = "true" ] && continue
@@ -812,7 +874,7 @@ cmd_next_task() {
         if [ -n "$recheck_at" ]; then
             if [[ "$recheck_at" > "$today" ]]; then continue; fi
         else
-            recheck_pending=$(jq -n --arg desc "$desc" --arg today "$today" "$_RECHECK_JQ | .pending")
+            recheck_pending=$(_jq_with_desc "$desc" --arg today "$today" "$_RECHECK_JQ | .pending")
             if [ "$recheck_pending" = "true" ]; then continue; fi
         fi
         rm -f "$seqmap_file"
@@ -859,7 +921,7 @@ cmd_task_gate() {
         _all_issues "$pid" "id,sequence_id,state" > "$seqmap_tmp"
         seqmap_file=$(_write_seq_map_file "$seqmap_tmp" "state")
         rm -f "$seqmap_tmp"
-        blocked=$(jq -n --arg desc "$desc" --rawfile seqmap_raw "$seqmap_file" \
+        blocked=$(_jq_with_desc "$desc" --rawfile seqmap_raw "$seqmap_file" \
             --argjson resolved "$resolved_ids" --argjson resolved_review "$resolved_review_ids" \
             "(\$seqmap_raw | fromjson) as \$seqmap | $_BLOCKER_JQ | .blocked")
         rm -f "$seqmap_file"
@@ -869,7 +931,7 @@ cmd_task_gate() {
     if [ -n "$recheck_at" ]; then
         recheck=$(jq -cn --arg d "$recheck_at" --arg today "$today" '{pending: ($d > $today), date: $d}')
     else
-        recheck=$(jq -n --arg desc "$desc" --arg today "$today" "$_RECHECK_JQ")
+        recheck=$(_jq_with_desc "$desc" --arg today "$today" "$_RECHECK_JQ")
     fi
     jq -n --argjson blocked "${blocked:-false}" --argjson recheck "$recheck" '{
         gated: ($blocked or ($recheck.pending == true)),
@@ -939,7 +1001,7 @@ cmd_list_blocked() {
     while IFS=$'\t' read -r id seq name priority; do
         [ -n "$id" ] || continue
         desc=$(_get_desc "$pid" "$id")
-        verdict=$(jq -n --arg desc "$desc" --rawfile seqmap_raw "$seqstate_file" \
+        verdict=$(_jq_with_desc "$desc" --rawfile seqmap_raw "$seqstate_file" \
             --argjson resolved "$resolved_ids" --argjson resolved_review "$resolved_review_ids" \
             "(\$seqmap_raw | fromjson) as \$seqmap | $_BLOCKER_JQ")
         blocked=$(printf '%s' "$verdict" | jq -r '.blocked')
@@ -953,7 +1015,7 @@ cmd_list_blocked() {
         if [ -n "$recheck_at" ]; then
             recheck=$(jq -cn --arg d "$recheck_at" --arg today "$today" '{pending: ($d > $today), date: $d}')
         else
-            recheck=$(jq -n --arg desc "$desc" --arg today "$today" "$_RECHECK_JQ")
+            recheck=$(_jq_with_desc "$desc" --arg today "$today" "$_RECHECK_JQ")
         fi
 
         [ "$blocked" = "true" ] || [ "$(printf '%s' "$recheck" | jq -r '.pending')" = "true" ] || continue
@@ -1199,16 +1261,27 @@ cmd_list_review() {
     ' "$issues_tmp")
     rm -f "$issues_tmp"
 
-    local out="[]" id seq name desc
+    # Both the growing accumulator and each task's own description_html can
+    # cross MAX_ARG_STRLEN (128 KiB) on a long-running Review queue — route
+    # both through files (--slurpfile/--rawfile), never argv, same reasoning
+    # as _jq_with_desc above.
+    local out_tmp id seq name desc desc_tmp new_tmp
+    out_tmp=$(mktemp); printf '[]' > "$out_tmp"
     while IFS=$'\t' read -r id seq name; do
         [ -n "$id" ] || continue
         desc=$(_get_desc "$pid" "$id")
-        out=$(jq -c -n --argjson acc "$out" --arg id "$id" --argjson seq "$seq" \
-            --arg name "$name" --arg desc "$desc" \
-            '$acc + [{id: $id, sequence_id: $seq, name: $name, description_html: $desc}]')
+        desc_tmp=$(mktemp)
+        printf '%s' "$desc" > "$desc_tmp"
+        new_tmp=$(mktemp)
+        jq -c -n --slurpfile acc "$out_tmp" --arg id "$id" --argjson seq "$seq" \
+            --arg name "$name" --rawfile desc "$desc_tmp" \
+            '$acc[0] + [{id: $id, sequence_id: $seq, name: $name, description_html: $desc}]' > "$new_tmp"
+        mv "$new_tmp" "$out_tmp"
+        rm -f "$desc_tmp"
     done <<< "$rows"
 
-    printf '%s\n' "$out" | jq '.'
+    jq '.' "$out_tmp"
+    rm -f "$out_tmp"
 }
 
 # Append the branch tag to the description AND post it as a comment.
@@ -1279,10 +1352,8 @@ cmd_update_description() {
     pid=$(_project_id)
     local desc_html
     desc_html=$(cat)
-    local payload
-    payload=$(jq -n --arg d "$desc_html" '{description_html: $d}')
-    _curl -X PATCH -d "$payload" \
-        "$BASE/projects/$pid/issues/$issue_id/" | jq '{id, name}'
+    _patch_desc "$pid" "$issue_id" "$desc_html"
+    jq -n --arg id "$issue_id" '{id: $id, ok: true}'
 }
 
 # Append HTML (read from stdin) to the END of the existing description_html.
@@ -1934,15 +2005,16 @@ cmd_list_images() {
     local pid
     pid=$(_project_id)
 
-    local desc
-    desc=$(_curl "$BASE/projects/$pid/issues/$issue_id/" | jq -r '.description_html // ""')
-    local comments_html
-    comments_html=$(_curl "$BASE/projects/$pid/issues/$issue_id/comments/" | jq -r '[.results[].comment_html // ""] | join(" ")')
+    local desc_tmp comments_tmp
+    desc_tmp=$(mktemp); comments_tmp=$(mktemp)
+    _curl "$BASE/projects/$pid/issues/$issue_id/" | jq -r '.description_html // ""' > "$desc_tmp"
+    _curl "$BASE/projects/$pid/issues/$issue_id/comments/" | jq -r '[.results[].comment_html // ""] | join(" ")' > "$comments_tmp"
 
-    jq -n --arg d "$desc" --arg c "$comments_html" '
+    jq -n --rawfile d "$desc_tmp" --rawfile c "$comments_tmp" '
         ($d + " " + $c) as $html |
         [$html | scan("<(?:image-component|img)[^>]*\\bsrc=\"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\"") | .[0]] | unique
     '
+    rm -f "$desc_tmp" "$comments_tmp"
 }
 
 # List an issue's native file attachments — files added through Plane's own
